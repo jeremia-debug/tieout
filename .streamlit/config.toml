@@ -1,0 +1,17 @@
+[server]
+address = "127.0.0.1"  # this computer only; the exports are confidential
+fileWatcherType = "none"
+showEmailPrompt = false
+
+[client]
+toolbarMode = "viewer"  # hides the Deploy button
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
+primaryColor = "#1F3864"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F4F6F9"
+textColor = "#1B2433"

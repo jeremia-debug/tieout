@@ -1,0 +1,24 @@
+# Company data. Every spreadsheet is blocked by default, wherever it is saved;
+# only the fictional demo files are let through at the end.
+*.xlsx
+*.xls
+*.xlsm
+*.csv
+/ledger export folder/
+/stage1_output/
+/stage2_output/
+/config/
+
+# Original Apps Scripts: they name the company and colleagues
+/scripts/
+
+# Fictional demo data, safe to publish
+!/demo_exports/*.xlsx
+!/demo_mapping.xlsx
+
+# Python and local tools
+__pycache__/
+*.pyc
+.venv/
+.claude/
+.streamlit/secrets.toml
