@@ -2,6 +2,7 @@
 address = "127.0.0.1"  # this computer only; the exports are confidential
 fileWatcherType = "none"
 showEmailPrompt = false
+enableStaticServing = true  # serves the font in static/
 
 [client]
 toolbarMode = "viewer"  # hides the Deploy button
@@ -10,8 +11,33 @@ toolbarMode = "viewer"  # hides the Deploy button
 gatherUsageStats = false
 
 [theme]
-base = "light"
-primaryColor = "#1F3864"
-backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#F4F6F9"
-textColor = "#1B2433"
+base = "dark"
+primaryColor = "#3B82F6"
+backgroundColor = "#0B1120"
+secondaryBackgroundColor = "#131C31"
+textColor = "#F8FAFC"
+borderColor = "rgba(148, 163, 184, 0.15)"
+dataframeBorderColor = "rgba(148, 163, 184, 0.12)"
+dataframeHeaderBackgroundColor = "#1A2540"
+showWidgetBorder = true
+greenColor = "#10B981"
+redColor = "#EF4444"
+yellowColor = "#F59E0B"
+violetColor = "#8B5CF6"
+blueColor = "#3B82F6"
+font = "Inter, sans-serif"
+baseFontSize = 15
+headingFontWeights = [700, 600, 600]
+headingFontSizes = ["1.75rem", "1.35rem", "1.1rem"]
+baseRadius = "0.6rem"
+
+[theme.sidebar]
+backgroundColor = "#0F172A"
+secondaryBackgroundColor = "#131C31"
+
+# Inter with fixed-width digits built in, so columns of figures line up
+[[theme.fontFaces]]
+family = "Inter"
+url = "app/static/Inter-tabular.woff2"
+weight = "100 900"
+style = "normal"

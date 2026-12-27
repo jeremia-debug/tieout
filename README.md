@@ -108,11 +108,13 @@ demo files, so real exports are not committed by accident.
 
 ## Screenshots
 
-**Control Room:** headline checks, the exceptions with what to do about each one, and the full reconciliation.
+**Control Room:** headline checks, the bridge from the ERP's profit to TieOut's, the exceptions with what to do
+about each one, and the full reconciliation.
 
 ![Control Room on the demo data](docs/control_room.png)
 
-**P&L Explorer:** the P&L by ledger or head, filtered by business unit. Click a row to see its vouchers.
+**P&L Explorer:** the P&L by ledger or head, filtered by business unit. Click a row to see its vouchers and
+confirm that they tie to the P&L.
 
 ![P&L Explorer on the demo data](docs/pnl_explorer.png)
 
@@ -123,4 +125,5 @@ The app also has a **Mapping Editor**, for assigning ledgers to heads and divisi
 
 Built with Python, Streamlit, pandas and openpyxl. All the calculations are in `engine/`; `app.py` only displays them.
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE). The bundled Inter font has its own
+[SIL Open Font License](static/Inter-OFL.txt).

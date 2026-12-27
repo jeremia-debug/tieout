@@ -5,14 +5,16 @@ All figures come from engine/. This file only loads, shows, filters and saves.
 """
 
 import io
+from decimal import Decimal
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
+import ui
 from engine import mapping, pipeline
 from engine.mapping import UNALLOCATED
-from engine.parser import ParseError, load_all
+from engine.parser import ZERO, ParseError, load_all
 from engine.pnl import NO_DIVISION, AllocationError
 from engine.reconcile import THRESHOLD
 from engine.report import EXCEPTION_COLUMNS, RECONCILIATION_COLUMNS, reconciliation_rows, rupees
@@ -23,15 +25,19 @@ MY_DATA = (str(ROOT / "ledger export folder"), str(ROOT / "config" / "mapping.xl
 DEMO_DATA = (str(ROOT / "demo_exports"), str(ROOT / "demo_mapping.xlsx"))  # made by generate_demo_data.py
 
 STATUS_LABELS = {
-    "MATCHED": "✅ Matched", "ROUNDING": "🔹 Rounding", "MATERIAL": "🔴 Material gap", "BLOCKED": "⛔ Blocked",
-    "NOT IN ERP": "🟠 Not in ERP P&L", "NO LEDGER FILE": "🟠 No ledger file",
+    "MATCHED": "Matched", "ROUNDING": "Rounding", "MATERIAL": "Material gap", "BLOCKED": "Blocked",
+    "NOT IN ERP": "Not in ERP P&L", "NO LEDGER FILE": "No ledger file",
 }
-
-
-STYLE = """<style>
-.block-container {padding: 4rem 2.5rem 3rem; max-width: 100%;}
-[data-testid="stMetricValue"] {font-size: 1.75rem; font-weight: 600;}
-</style>"""
+STATUS_COLOURS = {
+    "Matched": "#34D399", "Rounding": "#FBBF24", "Material gap": "#F87171", "Blocked": "#FBBF24",
+    "Not in ERP P&L": "#F87171", "No ledger file": "#F87171",
+}
+# Engine status -> (step on the bridge, colour), in the order shown
+BRIDGE_STEPS = {
+    "MATERIAL": ("Material gaps", ui.CRIMSON), "BLOCKED": ("Blocked duplicates", ui.AMBER),
+    "NOT IN ERP": ("Not in ERP P&L", ui.CRIMSON), "NO LEDGER FILE": ("No ledger file", ui.CRIMSON),
+    "ROUNDING": ("Rounding", ui.AMBER),
+}
 
 
 def cached(**options):
@@ -60,6 +66,16 @@ def full_run(folder, files, map_path, map_stamp):
     return pipeline.compute(load_exports(folder, files), mapping.load(map_path))
 
 
+def bridge_steps(run):
+    """How each kind of gap moves profit from the ERP's figure to TieOut's."""
+    paisa = Decimal("0.01")
+    effects = {status: sum((r.credit_gap - r.debit_gap for r in run.results if r.status == status), ZERO).quantize(paisa)
+               for status in BRIDGE_STEPS if status != "ROUNDING"}
+    # ERP files can carry fractions of a paisa. Rounding takes what is left, so the steps shown always add up.
+    effects["ROUNDING"] = run.profit.quantize(paisa) - run.erp_profit.quantize(paisa) - sum(effects.values())
+    return [(*reversed(BRIDGE_STEPS[status]), effect) for status, effect in effects.items() if effect]
+
+
 @cached(show_spinner=False, max_entries=2)
 def overview(folder, files, map_path, map_stamp):
     """Everything the screens need except the vouchers, so that clicks stay fast."""
@@ -67,6 +83,7 @@ def overview(folder, files, map_path, map_stamp):
     known = {label for label, _ in mapping.load(map_path).divisions.values()} | {NO_DIVISION}
     return {
         "summary": pipeline.summary(run),
+        "bridge": bridge_steps(run),
         "period": run.date_range,
         "files": run.file_count,
         "entries": run.entry_count,
@@ -103,45 +120,76 @@ def counted(number, noun):
     return f"{number:,} {noun if number == 1 else noun + 's'}"
 
 
-def styled(frame, columns):
+def styled(frame, columns, total_row=False):
     """Indian digit grouping and red negatives; the cells stay numeric, so sorting still works."""
     columns = [c for c in columns if c in frame.columns]
-    return (frame.style.format(money, subset=columns)
-            .map(lambda v: "color: #B42318" if pd.notna(v) and v <= -0.005 else "", subset=columns))
+    style = (frame.style.format(money, subset=columns)
+             .map(lambda v: ui.NEGATIVE if pd.notna(v) and v <= -0.005 else "", subset=columns))
+    if "Status" in frame.columns:
+        style = style.map(lambda v: f"color: {STATUS_COLOURS.get(v, '')}", subset=["Status"])
+    return style.map(lambda v: ui.TOTAL_ROW, subset=pd.IndexSlice[[frame.index[-1]], :]) if total_row else style
+
+
+def with_total(frame, label_column, label, amounts):
+    """Add a bold closing row that sums the rows shown."""
+    total = {c: "" for c in frame.columns} | {c: frame[c].sum() for c in amounts} | {label_column: label}
+    return pd.concat([frame, pd.DataFrame([total])], ignore_index=True)
+
+
+def issues(data):
+    """Short phrases for the status pill. A repeated ledger with no entries needs no action."""
+    kinds = pd.Series([row[0] for row in data["exceptions"]], dtype=str).value_counts()
+    names = {"Material gap": "material gap", "Blocked": "blocked duplicate", "Not in erp": "ledger not in ERP",
+             "No ledger file": "missing ledger", "Ledger not mapped": "unmapped ledger",
+             "Untagged entry": "untagged voucher", "Unassigned division": "unassigned voucher",
+             "Confirm mapping": "mapping to confirm", "File control": "file check", "Ledger control": "ledger check"}
+    return [counted(kinds[kind], name) for kind, name in names.items() if kind in kinds]
 
 
 def control_room(data):
     s = data["summary"]
-    cards = st.columns(4)
-    cards[0].metric("✅ Ledgers Matched", f"{s['matched']} / {s['ledgers']}", "exact to the paisa",
-                    delta_color="off", delta_arrow="off", border=True)
-    cards[1].metric("🔴 Material Gaps" if s["material"][0] else "✅ Material Gaps", s["material"][0],
-                    rs(s["material"][1]), delta_color="off", delta_arrow="off", border=True,
-                    help=f"Ledgers where the files and the ERP P&L differ by more than ₹{THRESHOLD}")
-    cards[2].metric("🔹 Rounding Diffs", s["rounding"][0], f"{rs(s['rounding'][1])} in total",
-                    delta_color="off", delta_arrow="off", border=True, help=f"Differences of ₹{THRESHOLD} or less")
-    cards[3].metric("🟠 Unallocated Amount" if s["unallocated"][0] else "✅ Unallocated Amount",
-                    rs(s["unallocated"][1]), f"{s['unallocated'][0]} {'entry' if s['unallocated'][0] == 1 else 'entries'}, net",
-                    delta_color="off", delta_arrow="off", border=True,
-                    help="Entries with no division, or whose division has no business unit")
+    material = [row[1] for row in data["reconciliation"] if row[2] == "MATERIAL"]
+    entries = f"{s['unallocated'][0]} {'entry' if s['unallocated'][0] == 1 else 'entries'}"
+    st.html(ui.cards([
+        (ui.EMERALD, "Ledgers matched", f"{s['matched']} / {s['ledgers']}", f"{s['matched'] / s['ledgers']:.1%}",
+         "Exact to the paisa"),
+        (ui.CRIMSON, "Material gaps", rs(s["material"][1]), counted(s["material"][0], "ledger"),
+         ", ".join(material[:2]) + (" and more" if len(material) > 2 else "") or f"None over ₹{THRESHOLD}"),
+        (ui.AMBER, "Rounding diffs", rs(s["rounding"][1]), counted(s["rounding"][0], "ledger"),
+         f"Differences of ₹{THRESHOLD} or less"),
+        (ui.VIOLET, "Unallocated amount", rs(s["unallocated"][1]), entries, "Net of vouchers with no business unit"),
+    ]))
     if s["stopped"]:
         st.error(f"{counted(s['stopped'], 'ledger')} blocked, missing a file or missing from the ERP P&L, so the "
                  "profit is incomplete. See the exceptions.")
 
-    st.subheader("Exceptions to act on")
     exceptions = pd.DataFrame(data["exceptions"], columns=EXCEPTION_COLUMNS)
+    checks = exceptions["Type"].isin(["File control", "Ledger control"]).sum()
+    gaps = s["material"][0] + s["stopped"]
+    st.html(ui.bridge(
+        ("ERP net profit", rs(s["erp_profit"])),
+        [(colour, label, ("+" if amount > 0 else "") + rs(amount)) for colour, label, amount in data["bridge"]],
+        ("Adjusted TieOut net profit", rs(s["profit"])),
+        [(ui.AMBER if checks else ui.EMERALD, "Lock 1, parser totals", f"{checks} to check" if checks else "verified"),
+         (ui.EMERALD, "Lock 2, allocation", "verified"),
+         (ui.CRIMSON if gaps else ui.EMERALD, "Lock 3, ERP bridge", counted(gaps, "open gap") if gaps else "verified")]))
+
+    st.subheader("Exceptions to act on", anchor=False)
     kinds = list(dict.fromkeys(exceptions["Type"]))
     chosen = st.pills("Type", kinds, selection_mode="multi", key="exception_types",
-                      format_func=lambda k: f"{k} ({(exceptions['Type'] == k).sum()})")
+                      format_func=lambda k: f"{ui.PILLS[k][0]} ({(exceptions['Type'] == k).sum()})")
     if chosen:
         exceptions = exceptions[exceptions["Type"].isin(chosen)]
-    exceptions["Row"] = exceptions["Row"].astype(str)
-    exceptions[["Debit", "Credit"]] = exceptions[["Debit", "Credit"]].astype(float).fillna(0)  # shown blank
-    st.dataframe(styled(exceptions, ["Debit", "Credit"]), hide_index=True, width="stretch",
-                 column_order=["Type", "Ledger", "Debit", "Credit", "Action", "Voucher", "Note", "Code", "File", "Row"],
-                 column_config={c: st.column_config.NumberColumn(width=125) for c in ("Debit", "Credit")})
+    if exceptions.empty:
+        st.success("Nothing to act on.")
+    else:
+        st.html(ui.exceptions([{
+            "kind": r["Type"], "ledger": r["Ledger"], "code": r["Code"], "debit": money(r["Debit"]),
+            "credit": money(r["Credit"]), "voucher": r["Voucher"], "note": r["Note"][:1].upper() + r["Note"][1:], "action": r["Action"],
+            "file": f"{r['File']}, row {r['Row']}" if r["File"] and r["Row"] != "" else r["File"],
+        } for r in exceptions.to_dict("records")]))
 
-    st.subheader("Reconciliation: ledger files against the ERP P&L")
+    st.subheader("Reconciliation: ledger files against the ERP P&L", anchor=False)
     frame = pd.DataFrame(data["reconciliation"], columns=RECONCILIATION_COLUMNS)
     frame["Status"] = frame["Status"].map(STATUS_LABELS)
     statuses = list(dict.fromkeys(frame["Status"]))
@@ -149,8 +197,11 @@ def control_room(data):
                       format_func=lambda k: f"{k} ({(frame['Status'] == k).sum()})")
     if chosen:
         frame = frame[frame["Status"].isin(chosen)]
-    st.dataframe(styled(frame, [c for c in RECONCILIATION_COLUMNS if "debit" in c.lower() or "credit" in c.lower()]),
-                 hide_index=True, width="stretch", height=460)
+    amounts = [c for c in RECONCILIATION_COLUMNS if "debit" in c.lower() or "credit" in c.lower()]
+    frame = with_total(frame, "Ledger", "Total", amounts)
+    st.dataframe(styled(frame, amounts, total_row=True), hide_index=True, width="stretch", height=460,
+                 column_config={"Ledger": st.column_config.Column(width=240)}
+                 | {c: st.column_config.NumberColumn(width=130) for c in amounts})
 
 
 def latest_pick(view, selection):
@@ -189,47 +240,55 @@ def explorer(data, key):
     totals = dict(pipeline.unit_totals(pnl))
     s = data["summary"]
     if units:
-        st.markdown(f"**Net for {', '.join(units)}: {rs(sum(totals[u] for u in units))}**")
+        st.html(ui.net_line([(f"Net for {', '.join(units)}", rs(sum(totals[u] for u in units)))]))
     else:
-        st.markdown(f"**Profit for the period: {rs(s['profit'])}** from the ledger files; "
-                    f"{rs(s['erp_profit'])} from the ERP P&L lines")
+        st.html(ui.net_line([("TieOut net profit, from the ledger files", rs(s["profit"])),
+                             ("ERP net profit, from the P&L lines", rs(s["erp_profit"]))]))
     st.caption("Net is credits less debits. Validation is the ledger files less the ERP P&L. "
                "Click any row to see its vouchers.")
+    frame = with_total(frame, "Management Head" if by_head else "Ledger",
+                       "Net for selection" if units else "Net Profit", amounts)
 
     total_column = "Selected total" if units else "Ledger Total"
     # The key changes with the view, so an old selection can never point at a different row.
     view = f"pnl-{by_head}-{'|'.join(units)}-{divisions}-{active}-{hash(key)}"
-    event = st.dataframe(styled(frame, amounts), hide_index=True, width="stretch", height=min(480, 38 + 35 * len(frame)), key=view,
+    event = st.dataframe(styled(frame, amounts, total_row=True), hide_index=True, width="stretch", height=min(480, 38 + 35 * len(frame)), key=view,
                          on_select="rerun", selection_mode=["single-row", "single-cell"],
-                         column_config={names[-1] if by_head else "Ledger": st.column_config.Column(pinned=True),
+                         column_config={names[-1] if by_head else "Ledger": st.column_config.Column(pinned=True, width=240),
                                         "Validation": st.column_config.NumberColumn(width=125)})
     chosen = latest_pick(view, event.selection)
     if chosen is None:
         return
 
+    if chosen == len(frame) - 1:
+        st.info("Click a ledger or head above the total to see its vouchers.")
+        return
     picked = frame.iloc[chosen]
     entries = vouchers(*key)
     found = entries[entries["Management Head"] == picked["Management Head"]] if by_head \
         else entries[entries["Code"] == picked["Code"]]
     if units:
         found = found[found["Business Unit"].isin(units)]
-    st.subheader(picked["Management Head"] if by_head else f"{picked['Ledger']} ({picked['Code']})")
+    title = picked["Management Head"] if by_head else f"{picked['Ledger']} ({picked['Code']})"
     if found.empty:
         blocked = {row[0] for row in data["reconciliation"] if row[2] == "BLOCKED"}
         if not by_head and picked["Code"] in blocked:
-            st.error("Blocked: this ledger has entries in more than one file, so none are counted. "
+            st.error(f"{title} is blocked: it has entries in more than one file, so none are counted. "
                      "Remove one of the files, then refresh.")
         else:
-            st.info("No entries in this period.")
+            st.info(f"{title} has no entries in this period.")
         return
-    agrees = abs(found["Net"].sum() - picked[total_column]) < 0.05
-    st.markdown(f"{len(found):,} voucher {'entry' if len(found) == 1 else 'entries'}, net **{rs(picked[total_column])}**. "
-                + ("✅ They add up to the P&L figure." if agrees else "🔴 They do not add up to the P&L figure."))
-    order = ["Date", "Voucher", "Voucher type", "Account", "Division - Sub-Division", "Business Unit",
-             "Debit", "Credit", "Net", "Document no.", "File", "Row"]
-    st.dataframe(styled(found[["Ledger"] + order if by_head else order], ["Debit", "Credit", "Net"]),
-                 hide_index=True, width="stretch", height=420,
-                 column_config={"Date": st.column_config.DateColumn(format="DD/MM/YYYY")})
+
+    ties = abs(found["Net"].sum() - picked[total_column]) < 0.05
+    order = ["Date", "Voucher", "Account", "Debit", "Credit", "Net", "Business Unit", "Division - Sub-Division",
+             "Voucher type", "Document no.", "File", "Row"]
+    with st.container(key="drill"):
+        st.html(ui.drill_header(title, f"{len(found):,} voucher {'entry' if len(found) == 1 else 'entries'}, "
+                                f"net {rs(picked[total_column])}", ties))
+        st.dataframe(styled(found[["Ledger"] + order if by_head else order], ["Debit", "Credit", "Net"]),
+                     hide_index=True, width="stretch", height=min(420, 38 + 35 * len(found)),
+                     column_config={"Date": st.column_config.DateColumn(format="DD/MM/YYYY")}
+                     | {c: st.column_config.NumberColumn(width=125) for c in ("Debit", "Credit", "Net")})
 
 
 def mapping_editor(data, path):
@@ -245,7 +304,7 @@ def mapping_editor(data, path):
     def options(frame, column, *extra):
         return sorted({v for v in [*frame[column], *extra] if v})
 
-    st.subheader("Ledgers to heads")
+    st.subheader("Ledgers to heads", anchor=False)
     new_head = st.text_input("Add a new head to the list (optional)", key="new_head").strip()
     attention = ledger_frame["Status"].isin([mapping.NEW, mapping.SUGGESTED])
     if attention.any():
@@ -265,7 +324,7 @@ def mapping_editor(data, path):
 
     left, right = st.columns([2.4, 1])
     with left:
-        st.subheader("Divisions to business units")
+        st.subheader("Divisions to business units", anchor=False)
         waiting = division_frame["Business Unit"] == UNALLOCATED
         if waiting.any():
             st.warning(f"{waiting.sum()} divisions have no business unit. They are listed first.")
@@ -278,7 +337,7 @@ def mapping_editor(data, path):
                 "Status": select(options=options(division_frame, "Status", mapping.CONFIRMED), required=True),
             })
     with right:
-        st.subheader("Business units")
+        st.subheader("Business units", anchor=False)
         st.caption("Save a new unit here first; it can then be assigned.")
         unit_edit = st.data_editor(pd.DataFrame({"Business Unit": maps.units}), hide_index=True, width="stretch",
                                    num_rows="dynamic", key=f"units-{version}")
@@ -321,10 +380,9 @@ def use(source):
 
 
 def main():
-    st.set_page_config(page_title=f"{TITLE} | {SUBTITLE}", page_icon="⚖️", layout="wide")
-    st.html(STYLE)
-    st.title(TITLE, anchor=False)
-    st.caption(SUBTITLE)
+    st.set_page_config(page_title=f"{TITLE} | {SUBTITLE}", page_icon=":material/balance:", layout="wide")
+    st.html(ui.STYLE)
+    top = st.container()  # filled once the figures are known, for the status
 
     # Without real exports (a fresh copy of the project), start on the demo.
     folder, map_path = st.session_state.get("source", MY_DATA if Path(MY_DATA[0]).is_dir() else DEMO_DATA)
@@ -339,8 +397,6 @@ def main():
         other, label = (MY_DATA, "Switch to my data") if folder == DEMO_DATA[0] else (DEMO_DATA, "Switch to demo data")
         if Path(other[0]).is_dir():
             st.button(label, on_click=use, args=(other,), width="stretch")
-        if folder == DEMO_DATA[0]:
-            st.info("Demo data: a fictional company")
 
     if not Path(folder).is_dir():
         st.error(f"Folder not found: {short(folder)}")
@@ -358,10 +414,12 @@ def main():
         st.error(f"Close this file in Excel, then refresh: {error.filename}")
         st.stop()
 
+    demo = folder == DEMO_DATA[0]
+    top.html(ui.header(TITLE, SUBTITLE, "Demo: Veltora" if demo else "Live Data", demo, issues(data)))
     with st.sidebar:
-        st.markdown(f"**Period**  \n{data['period'].removeprefix('Date range ')}")
-        st.markdown(f"**Read**  \n{data['files']} ledger files, {data['entries']:,} entries")
-        st.success("Lock 2 passed: every ledger total equals its business units plus Unallocated")
+        st.html(ui.sidebar_facts([("Period", data["period"].removeprefix("Date range ")),
+                                  ("Read", f"{data['files']} ledger files, {data['entries']:,} entries")],
+                                 "Lock 2 verified: every ledger equals its business units plus Unallocated"))
 
     if "notice" in st.session_state:
         st.toast(st.session_state.pop("notice"), icon="✅")
