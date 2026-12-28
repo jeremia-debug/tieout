@@ -8,21 +8,25 @@ import io
 from decimal import Decimal
 from pathlib import Path
 
+import openpyxl
 import pandas as pd
 import streamlit as st
 
+import charts
 import ui
-from engine import mapping, pipeline
-from engine.mapping import UNALLOCATED
+from engine import mapping, pipeline, variance
+from engine.mapping import UNALLOCATED, clean
 from engine.parser import ZERO, ParseError, load_all
 from engine.pnl import NO_DIVISION, AllocationError
 from engine.reconcile import THRESHOLD
 from engine.report import EXCEPTION_COLUMNS, RECONCILIATION_COLUMNS, reconciliation_rows, rupees
+from engine.variance import BUDGET, MONTHLY
 
 ROOT = Path(__file__).parent
 TITLE, SUBTITLE = "TieOut", "Deterministic ERP-to-P&L Reconciliation"
 MY_DATA = (str(ROOT / "ledger export folder"), str(ROOT / "config" / "mapping.xlsx"))
 DEMO_DATA = (str(ROOT / "demo_exports"), str(ROOT / "demo_mapping.xlsx"))  # made by generate_demo_data.py
+MY_BUDGET, DEMO_BUDGET = ROOT / "config" / "budget.xlsx", ROOT / "demo_budget.xlsx"
 
 STATUS_LABELS = {
     "MATCHED": "Matched", "ROUNDING": "Rounding", "MATERIAL": "Material gap", "BLOCKED": "Blocked",
@@ -90,6 +94,7 @@ def overview(folder, files, map_path, map_stamp):
         "reconciliation": reconciliation_rows(run.results),
         "exceptions": pipeline.exception_rows(run),
         "pnl": pipeline.without_entries(run.pnl),
+        "variance": variance.summarise(run.pnl, run.date_range),
         "new_divisions": [label for label, _ in run.pnl.division_columns if label not in known],
     }
 
@@ -204,11 +209,11 @@ def control_room(data):
                  | {c: st.column_config.NumberColumn(width=130) for c in amounts})
 
 
-def latest_pick(view, selection):
+def latest_pick(table, view, selection):
     """The row clicked last. A ticked row and a clicked cell can both be selected at once."""
     row = selection.rows[0] if selection.rows else None
     cell = tuple(selection.cells[0]) if selection.cells else None
-    old_view, old_row, old_cell, pick = st.session_state.get("pick", (None, None, None, None))
+    old_view, old_row, old_cell, pick = st.session_state.get(f"pick-{table}", (None, None, None, None))
     if view != old_view:
         old_row = old_cell = pick = None
     if cell is not None and cell != old_cell:
@@ -217,7 +222,7 @@ def latest_pick(view, selection):
         pick = row
     elif pick is None or (row, cell) != (old_row, old_cell):
         pick = cell[0] if cell is not None else row
-    st.session_state["pick"] = (view, row, cell, pick)
+    st.session_state[f"pick-{table}"] = (view, row, cell, pick)
     return pick
 
 
@@ -256,7 +261,7 @@ def explorer(data, key):
                          on_select="rerun", selection_mode=["single-row", "single-cell"],
                          column_config={names[-1] if by_head else "Ledger": st.column_config.Column(pinned=True, width=240),
                                         "Validation": st.column_config.NumberColumn(width=125)})
-    chosen = latest_pick(view, event.selection)
+    chosen = latest_pick("pnl", view, event.selection)
     if chosen is None:
         return
 
@@ -279,16 +284,203 @@ def explorer(data, key):
             st.info(f"{title} has no entries in this period.")
         return
 
-    ties = abs(found["Net"].sum() - picked[total_column]) < 0.05
+    voucher_panel(title, found, picked[total_column], show_ledger=by_head)
+
+
+def voucher_panel(title, found, expected, show_ledger):
+    """The entries behind a figure, with a check that they add up to it."""
+    ties = abs(found["Net"].sum() - expected) < 0.05
     order = ["Date", "Voucher", "Account", "Debit", "Credit", "Net", "Business Unit", "Division - Sub-Division",
              "Voucher type", "Document no.", "File", "Row"]
     with st.container(key="drill"):
         st.html(ui.drill_header(title, f"{len(found):,} voucher {'entry' if len(found) == 1 else 'entries'}, "
-                                f"net {rs(picked[total_column])}", ties))
-        st.dataframe(styled(found[["Ledger"] + order if by_head else order], ["Debit", "Credit", "Net"]),
+                                f"net {rs(expected)}", ties))
+        st.dataframe(styled(found[["Ledger"] + order if show_ledger else order], ["Debit", "Credit", "Net"]),
                      hide_index=True, width="stretch", height=min(420, 38 + 35 * len(found)),
                      column_config={"Date": st.column_config.DateColumn(format="DD/MM/YYYY")}
                      | {c: st.column_config.NumberColumn(width=125) for c in ("Debit", "Credit", "Net")})
+
+
+PILL_COLOURS = {"Material · Favorable": "#065F46", "Material · Unfavorable": "#7F1D1D", "Not material": "#27344D"}
+BADGES = {variance.FAVORABLE: "Fav", variance.UNFAVORABLE: "Unfav", variance.ON_TARGET: variance.ON_TARGET}
+
+
+def tone(direction):
+    return {variance.FAVORABLE: ui.EMERALD, variance.UNFAVORABLE: ui.CRIMSON}.get(direction, ui.SLATE)
+
+
+def signed(value):
+    return ("+" if value > 0 else "") + rs(value)
+
+
+def budget_source(demo, base):
+    """The budget file to use, or None after explaining how to add one."""
+    if demo:
+        return DEMO_BUDGET if DEMO_BUDGET.is_file() else None
+    with st.expander("Budget file", expanded=not MY_BUDGET.is_file()):
+        st.caption("One row per P&L head and business unit, for the same dates as the exports. Enter costs as positive "
+                   "numbers. An uploaded file is used for this session only; to keep one, save it as config/budget.xlsx.")
+        left, right = st.columns([3, 1], vertical_alignment="bottom")
+        uploaded = left.file_uploader("Upload budget.xlsx", type="xlsx", key="budget_file")
+        right.download_button("Blank template", data=lambda: template_bytes(base), file_name="budget.xlsx",
+                              icon=":material/download:", on_click="ignore", width="stretch")
+    return uploaded or (MY_BUDGET if MY_BUDGET.is_file() else None)
+
+
+def template_bytes(base):
+    book = openpyxl.Workbook()
+    for row in [variance.BUDGET_COLUMNS, *variance.budget_template(base)]:
+        book.active.append(row)
+    for letter, width in (("A", 44), ("B", 22), ("C", 16)):
+        book.active.column_dimensions[letter].width = width
+    buffer = io.BytesIO()
+    book.save(buffer)
+    return buffer.getvalue()
+
+
+def kpi_cards(c, units):
+    k = variance.kpis(c, units)
+
+    def amount(v, label):
+        return (tone(v.direction), label, BADGES[v.direction], rs(v.actual), f"{c.benchmark_name} {rs(v.benchmark)}",
+                [signed(v.change), variance.percent_text(v, c.mode)], [])
+
+    def share(value):
+        return "N/M" if value is None else f"{value:.1%}"
+
+    shift = k.gross_margin.shift
+    direction = "N/M" if shift is None else (variance.FAVORABLE if shift > 0 else variance.UNFAVORABLE if shift < 0
+                                             else variance.ON_TARGET)
+    gross = (tone(direction), "Gross margin", BADGES.get(direction, direction), share(k.gross_margin.actual),
+             f"{c.benchmark_name} {share(k.gross_margin.benchmark)}", ["N/M" if shift is None else f"{shift:+} bps"],
+             ["Gross profit", signed(k.gross_profit.change), variance.percent_text(k.gross_profit, c.mode)])
+    return ui.kpis([amount(k.revenue, "Revenue"), gross, amount(k.opex, "Total OpEx"), amount(k.net_profit, "Net profit")])
+
+
+@st.fragment  # its controls redraw this tab only
+def variance_tab(data, key, demo):
+    base = data["variance"]
+    mode_col, detail_col, unit_col, rupee_col, percent_col = st.columns([2.7, 1.3, 1.25, 1.2, 1.05],
+                                                                        vertical_alignment="bottom")
+    mode = mode_col.segmented_control("Compare", [BUDGET, MONTHLY], default=BUDGET, required=True, key="variance_mode")
+    unit = unit_col.selectbox("Business Unit", ["All BUs", *base.units], key="variance_unit")
+    steps = [0, 25_000, 50_000, 100_000, 200_000, 500_000, 1_000_000, 2_500_000]
+    floor = rupee_col.select_slider("Material above (₹)", steps, value=int(variance.DEFAULT_RUPEES),
+                                    format_func=lambda v: charts.compact(v).replace(".00", ""), key="variance_rupees")
+    percent = percent_col.slider("and above (%)", 0, 25, int(variance.DEFAULT_PERCENT), key="variance_percent")
+    units = () if unit == "All BUs" else (unit,)
+
+    if mode == MONTHLY:
+        choices = base.months[1:]
+        if not choices:
+            st.info("The exports cover a single month, so there is nothing to compare it with.")
+            return
+        whole = [m for m in choices if m not in base.partial]
+        month = detail_col.selectbox("Month", choices, index=choices.index((whole or choices)[-1]),
+                                     format_func=variance.month_name, key=f"variance_month-{demo}")
+        c = variance.compare_months(base, month)
+    else:
+        source = budget_source(demo, base)
+        if source is None:
+            st.info("Add a budget to compare with, or switch to Month-over-Month.")
+            return
+        try:
+            c = variance.compare_budget(base, variance.check_budget(variance.load_budget(source), base))
+        except variance.BudgetError as error:
+            st.error(str(error))
+            return
+        except PermissionError:
+            st.error("Close the budget file in Excel, then refresh.")
+            return
+        lock = c.lock4
+        detail_col.html('<div class="label" style="margin-bottom:.5rem">Budget check</div>' + ui.tag(
+            f"Lock 4 · {lock.mapped}/{len(lock.lines)} lines" + ("" if lock.passed else " mapped"),
+            ui.EMERALD if lock.passed else ui.CRIMSON))
+        if not lock.passed:
+            st.error(f"{counted(len(lock.orphans), 'budget line')} could not be placed, so the budget below is incomplete. "
+                     "Fix them in the budget file.")
+            st.html(ui.orphans([(o.row, o.head, o.unit, clean(o.raw), o.problem) for o in lock.orphans]))
+    for note in c.notes + variance.blocked_note(base):
+        st.warning(note, icon=":material/info:")
+
+    st.html(kpi_cards(c, units))
+    left, right = st.columns(2)
+    quiet = {"displayModeBar": False}
+    with left, st.container(key="chart-bridge", height="stretch"):
+        st.html(ui.chart_title(f"Profit bridge: {c.benchmark_name} to {c.actual_name}",
+                               "Green steps add to profit, red steps reduce it"))
+        st.plotly_chart(charts.waterfall(variance.waterfall(c, units), rs), theme=None, config=quiet, key="fig-bridge")
+    with right, st.container(key="chart-trend", height="stretch"):
+        starred = ". * marks a partial month" if base.partial else ""
+        st.html(ui.chart_title("Monthly revenue and net margin", f"Bars: revenue. Line: net margin %{starred}"))
+        st.plotly_chart(charts.trend(variance.trend(base, units), rs), theme=None, config=quiet, key="fig-trend")
+    left, right = st.columns(2)
+    with left, st.container(key="chart-units", height="stretch"):
+        st.html(ui.chart_title("Net profit variance by business unit", f"{c.actual_name} against {c.benchmark_name}"))
+        rows = variance.by_unit(c, units)
+        if rows:
+            st.plotly_chart(charts.units(rows, rs), theme=None, config=quiet, key="fig-units")
+    with right, st.container(key="chart-drivers", height="stretch"):
+        good, bad = variance.drivers(c, units)
+        largest = max([abs(d.effect) for d in good + bad], default=1)
+        st.html(ui.chart_title("Top drivers", "By ledger, effect on profit" if mode == MONTHLY
+                               else "By head and business unit, effect on profit"))
+        st.html(ui.drivers([(colour, f"Top {name}", [(d.label, charts.compact(d.effect, sign=True),
+                                                     float(abs(d.effect) / largest * 100)) for d in found])
+                            for colour, name, found in ((ui.EMERALD, "favorable", good), (ui.CRIMSON, "unfavorable", bad))]))
+
+    variance_table(c, units, unit, Decimal(floor), Decimal(percent), key)
+
+
+def variance_table(c, units, unit, floor, percent, key):
+    st.subheader("Variance by P&L head", anchor=False)
+    st.caption(f"Costs are shown as positive amounts. Material means a change of more than {rs(floor)} and more than "
+               f"{percent}%. Click a row to see its vouchers.")
+    lines = variance.by_head(c, units)
+    shown = [*lines, variance.kpis(c, units).net_profit]
+    frame = pd.DataFrame({
+        "P&L Head": [v.label for v in shown],
+        c.benchmark_name: [float(v.benchmark) for v in shown],
+        c.actual_name: [float(v.actual) for v in shown],
+        "Var ₹": [float(v.change) for v in shown],
+        "Var %": [variance.percent_text(v, c.mode) for v in shown],
+        "Status": [[f"Material · {v.direction}" if v.material(floor, percent) else "Not material"] for v in shown]})
+    amounts = [c.benchmark_name, c.actual_name]
+    colours = {variance.FAVORABLE: "color: #34D399", variance.UNFAVORABLE: "color: #F87171"}
+    style = (frame.style.format(money, subset=amounts)
+             .format(lambda x: ("+" if x > 0 else "") + money(x), subset=["Var ₹"])
+             .map(lambda x: ui.TOTAL_ROW, subset=pd.IndexSlice[[len(lines)], :])
+             .apply(lambda column: [colours.get(v.direction, "") for v in shown], subset=["Var ₹"])
+             .apply(lambda column: [colours.get(v.direction, "") for v in shown], subset=["Var %"]))
+    view = f"variance-{c.mode}-{c.month}-{unit}-{hash(key)}"
+    right = {"width": 128}
+    event = st.dataframe(
+        style, hide_index=True, width="stretch", height=38 + 35 * len(frame), key=view, on_select="rerun",
+        selection_mode=["single-row", "single-cell"],
+        column_config={"P&L Head": st.column_config.Column(width=230),
+                       **{name: st.column_config.NumberColumn(**right) for name in [*amounts, "Var ₹"]},
+                       "Var %": st.column_config.TextColumn(width=85, alignment="right"),
+                       "Status": st.column_config.MultiselectColumn(
+                           width=170, options=list(PILL_COLOURS), color=list(PILL_COLOURS.values()))})
+    chosen = latest_pick("variance", view, event.selection)
+    if chosen is None:
+        return
+    if chosen >= len(lines):
+        st.info("Click a head above the total to see its vouchers.")
+        return
+    head = lines[chosen].label
+    entries = vouchers(*key)
+    found = entries[entries["Management Head"] == head]
+    if units:
+        found = found[found["Business Unit"].isin(units)]
+    if c.month:
+        found = found[found["Date"].dt.strftime("%Y-%m") == c.month]
+    title = " · ".join([head, unit, c.actual_name if c.month else "whole period"])
+    if found.empty:
+        st.info(f"{title}: no entries.")
+        return
+    expected = variance.total(c.actual, lambda h, u: h == head and (not units or u in units))
+    voucher_panel(title, found, float(expected), show_ledger=True)
 
 
 def mapping_editor(data, path):
@@ -423,7 +615,8 @@ def main():
 
     if "notice" in st.session_state:
         st.toast(st.session_state.pop("notice"), icon="✅")
-    control, explore, edit, download = st.tabs(["Control Room", "P&L Explorer", "Mapping Editor", "Export"])
+    control, explore, edit, download, vary = st.tabs(
+        ["Control Room", "P&L Explorer", "Mapping Editor", "Export", "Variance & FP&A"])
     with control:
         control_room(data)
     with explore:
@@ -432,6 +625,8 @@ def main():
         mapping_editor(data, Path(map_path))
     with download:
         export(key)
+    with vary:
+        variance_tab(data, key, demo)
 
 
 # The guard matters: load_all() starts worker processes, which import this file on Windows.

@@ -15,10 +15,13 @@
 # Fictional demo data, safe to publish
 !/demo_exports/*.xlsx
 !/demo_mapping.xlsx
+!/demo_budget.xlsx
 
 # Python and local tools
 __pycache__/
 *.pyc
+.pytest_cache/
+pytest-cache-files-*/
 .venv/
 .claude/
 .streamlit/secrets.toml

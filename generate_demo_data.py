@@ -1,4 +1,4 @@
-"""Create demo_exports/ and demo_mapping.xlsx for a fictional equipment-rental company.
+"""Create demo_exports/, demo_mapping.xlsx and demo_budget.xlsx for a fictional equipment-rental company.
 
 Usage: py generate_demo_data.py
 
@@ -9,6 +9,10 @@ every time. Three problems are planted for the Control Room to find:
 1. Material gap: the P&L is missing the July debits of Interest on Term Loan.
 2. Duplicate ledger: Equipment Transport is exported in two files.
 3. Untagged vouchers: two Domestic Travel vouchers have no division.
+
+The budget tells three stories for the Variance tab: rental revenue beats budget, equipment
+maintenance overruns in Material Handling, and margins slip slightly because the cost of goods
+sold rises faster than sales. Everything else stays within a few percent.
 """
 
 import datetime
@@ -21,9 +25,10 @@ from openpyxl.styles import Font, PatternFill
 
 from engine import mapping
 from engine.report import rupees
+from engine.variance import BUDGET_COLUMNS
 
 ROOT = Path(__file__).parent
-FOLDER, MAPPING = ROOT / "demo_exports", ROOT / "demo_mapping.xlsx"
+FOLDER, MAPPING, BUDGET = ROOT / "demo_exports", ROOT / "demo_mapping.xlsx", ROOT / "demo_budget.xlsx"
 
 GROUP, COMPANY, TAG = "Veltora Group", "Veltora Equipment Rentals Limited", "VER"
 YEAR, MONTHS = 2026, (4, 5, 6, 7, 8)
@@ -73,6 +78,7 @@ class Account:
     low: int
     high: int
     divisions: list
+    head: str = ""  # management head, when it differs from the group's
     opening: float = 0.0
     entries: list = field(default_factory=list)
 
@@ -105,26 +111,27 @@ GROUPS = [
     Group("E2000", "Direct Expenses -  Operations", "02. Direct Expense", "04. Operations",
           "04. Direct Operating Costs", "Direct Expenses.xlsx", [
               Account("E2001", "Direct - Operator Wages", "Dr", 10, 90_000, 240_000, RENTAL),
-              Account("E2002", "Direct - Machine Repairs", "Dr", 14, 8_000, 95_000, RENTAL + SERVICE),
+              Account("E2002", "Direct - Machine Repairs", "Dr", 14, 8_000, 95_000, RENTAL + SERVICE,
+                      head="05. Equipment Maintenance"),
               Account("E2003", "Direct - Equipment Transport", "Dr", 12, 12_000, 70_000, RENTAL),
               Account("E2004", "Direct - Machine Insurance", "Dr", 3, 40_000, 160_000, RENTAL),
               Account("E2005", "Direct - Yard Rent", "Dr", 3, 180_000, 260_000, RENTAL)]),
     Group("E3000", "Indirect Expenses -  Employees benefit expenses", "03. Indirect Expense", "05. Employee Benefits",
-          "05. Employee Benefits", "Indirect Expenses.xlsx", [
+          "06. Employee Benefits", "Indirect Expenses.xlsx", [
               Account("E3001", "Indirect - Salaries", "Dr", 5, 380_000, 620_000, OFFICE),
               Account("E3002", "Indirect - Staff Welfare", "Dr", 6, 2_000, 18_000, OFFICE)]),
     Group("E4000", "Indirect Expenses -  Administration", "03. Indirect Expense", "06. Administration",
-          "06. Administration", "Indirect Expenses.xlsx", [
+          "07. Administration", "Indirect Expenses.xlsx", [
               Account("E4001", "Indirect - Office Rent", "Dr", 1, 320_000, 320_000, OFFICE),
               Account("E4002", "Indirect - Professional Fees", "Dr", 3, 25_000, 150_000, OFFICE),
               Account("E4003", "Indirect - Software and IT", "Dr", 4, 6_000, 55_000, OFFICE),
               Account("E4004", "Indirect - Domestic Travel", "Dr", 9, 3_000, 28_000, OFFICE + SALES)]),
     Group("E5000", "Indirect Expenses -  Finance Cost", "03. Indirect Expense", "07. Finance Cost",
-          "07. Finance Cost", "Finance Cost and Other Income.xlsx", [
+          "08. Finance Cost", "Finance Cost and Other Income.xlsx", [
               Account("E5001", "Interest on Term Loan", "Dr", 6, 110_000, 340_000, RENTAL),
               Account("E5002", "Indirect - Bank Charges", "Dr", 5, 1_500, 24_000, OFFICE)]),
     Group("R3000", "Other Income -  Other Income", "04. Other Income", "08. Other Income",
-          "08. Other Income", "Finance Cost and Other Income.xlsx", [
+          "09. Other Income", "Finance Cost and Other Income.xlsx", [
               Account("R3001", "Interest Received - Deposits", "Cr", 1, 40_000, 65_000, OFFICE),
               Account("R3002", "Income - Scrap Sales", "Cr", 2, 8_000, 48_000, OFFICE)]),
 ]
@@ -281,7 +288,48 @@ def write_pnl(path):
     save(path, "Trading_and_profit_and_loss", rows, 6, bold)
 
 
-def generate(folder=FOLDER, map_path=MAPPING):
+# Actual divided by budget: the planted stories. Everything else gets ordinary drift.
+STORIES = {
+    ("01. Rental and Service Income", "Access Rental"): 1.12,
+    ("01. Rental and Service Income", "Material Handling"): 1.04,
+    ("05. Equipment Maintenance", "Material Handling"): 1.38,
+    ("03. Cost of Goods Sold", "Equipment Sales"): 1.20,
+}
+DRIFT = (1.02, 0.98, 1.01, 1.03, 0.99, 0.97)
+
+
+def write_budget(path):
+    """Budget by head and business unit, rounded to Rs 1,000. Costs are positive numbers.
+
+    Equipment Transport is left out: TieOut blocks it as a duplicate, so it is not in Actual.
+    """
+    actual = {}
+    for group in GROUPS:
+        for account in group.accounts:
+            if account.code == DUPLICATE_LEDGER:
+                continue
+            for e in account.entries:
+                if e["division"]:
+                    key = account.head or group.head, DIVISIONS[e["division"], e["sub_division"]]
+                    net = e["Cr"] - e["Dr"] if account.side == "Cr" else e["Dr"] - e["Cr"]
+                    actual[key] = actual.get(key, 0.0) + net
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = "Budget"
+    sheet.append(BUDGET_COLUMNS)
+    for number, (key, value) in enumerate(sorted(actual.items())):
+        sheet.append([*key, round(value / STORIES.get(key, DRIFT[number % len(DRIFT)]), -3)])
+    for cell in sheet[1]:
+        cell.font = Font(bold=True)
+    for cell in sheet["C"][1:]:
+        cell.number_format = "#,##,##0"
+    for letter, width in (("A", 34), ("B", 22), ("C", 16)):
+        sheet.column_dimensions[letter].width = width
+    sheet.freeze_panes = "A2"
+    book.save(path)
+
+
+def generate(folder=FOLDER, map_path=MAPPING, budget_path=None):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     fill_accounts(random.Random(2026))
@@ -300,13 +348,16 @@ def generate(folder=FOLDER, map_path=MAPPING):
     write_pnl(folder / f"{TAG} P&L - 31.08.{YEAR}.xlsx")
 
     mapping.write(Path(map_path),
-                  [[a.code, a.name, g.main_head, g.parent, g.head, mapping.CONFIRMED]
+                  [[a.code, a.name, g.main_head, g.parent, a.head or g.head, mapping.CONFIRMED]
                    for g in GROUPS for a in g.accounts],
                   [[f"{d} - {s}", unit, mapping.CONFIRMED] for (d, s), unit in DIVISIONS.items()], UNITS)
+    if budget_path:
+        write_budget(budget_path)
     return len(files) + 1
 
 
 if __name__ == "__main__":
-    count = generate()
+    count = generate(budget_path=BUDGET)
     print(f"{count} files written to {FOLDER}")
     print(f"Mapping written to {MAPPING}")
+    print(f"Budget written to {BUDGET}")

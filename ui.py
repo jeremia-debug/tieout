@@ -90,6 +90,27 @@ html, body, .stApp, .stApp * {font-variant-numeric: tabular-nums;}
 .scroll td:nth-child(2) {min-width: 190px;} .scroll td:nth-child(5) {white-space: nowrap;}
 .scroll td small {display: block; color: var(--muted); font-size: .76rem;}
 
+/* Variance tab */
+.kpi .top {display: flex; justify-content: space-between; align-items: center; gap: .5rem;}
+.kpi .pill, .pill.keep {white-space: nowrap; flex: none;}
+.kpi .value {margin-bottom: .1rem; font-size: min(1.6rem, 10.8cqi);}
+.kpi .against {color: var(--muted); font-size: .8rem; white-space: nowrap;}
+.kpi .delta {display: flex; flex-wrap: wrap; column-gap: .6rem; border-top: 1px solid var(--line); margin-top: .65rem;
+  padding-top: .55rem; font-size: .82rem; font-weight: 600; color: var(--t);}
+.kpi .delta span {white-space: nowrap;}
+.kpi .delta .note {font-weight: 400; font-size: .76rem;}
+.chart-title {font-size: 1rem; font-weight: 600; color: var(--text);}
+.chart-title + .note {margin-top: .15rem;}
+[class*="st-key-chart"] {background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+  padding: 1rem 1.1rem .6rem;}
+.drivers {display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: .3rem 1.4rem;}
+.drivers .label {color: var(--t); margin-bottom: .5rem;}
+.driver {margin-bottom: .6rem;}
+.driver .line {display: flex; justify-content: space-between; gap: .8rem; font-size: .8rem; color: var(--text);}
+.driver .line b {white-space: nowrap; color: var(--t); font-weight: 600;}
+.driver .track {height: 5px; border-radius: 3px; background: rgba(148, 163, 184, .1); margin-top: .25rem;}
+.driver .track div {height: 100%; border-radius: 3px; background: var(--c);}
+
 /* Tabs, buttons and the voucher panel */
 [role="tab"] p {font-size: .92rem; font-weight: 500;}
 [role="tab"][aria-selected="true"] p {color: #60A5FA; font-weight: 600;}
@@ -159,6 +180,42 @@ def exceptions(rows):
     return ('<div class="scroll"><table><thead><tr><th>Type</th><th>Ledger</th><th class="num">Debit</th>'
             '<th class="num">Credit</th><th>Voucher</th><th>What was found</th><th>Recommended action</th></tr></thead>'
             f"<tbody>{body}</tbody></table></div>")
+
+
+def tag(text, colour):
+    return f'<span class="pill keep {colour}">{escape(text)}</span>'
+
+
+def kpis(items):
+    """items: (colour, label, badge, actual, benchmark line, [variance parts], [note parts])"""
+    return '<div class="cards">' + "".join(
+        f'<div class="card kpi {colour}"><div class="top"><div class="label">{escape(label)}</div>{tag(badge, colour)}</div>'
+        f'<div class="value">{escape(actual)}</div><div class="against">{escape(against)}</div>'
+        f'<div class="delta">{"".join(f"<span>{escape(p)}</span>" for p in parts)}'
+        + "".join(f'<span class="note">{escape(n)}</span>' for n in notes) + "</div></div>"
+        for colour, label, badge, actual, against, parts, notes in items) + "</div>"
+
+
+def chart_title(title, note):
+    return f'<div class="chart-title">{escape(title)}</div><div class="note">{escape(note)}</div>'
+
+
+def drivers(groups):
+    """groups: (colour, title, [(label, amount text, bar width 0-100)])"""
+    return '<div class="drivers">' + "".join(
+        f'<div class="{colour}"><div class="label">{escape(title)}</div>' + ("".join(
+            f'<div class="driver"><div class="line"><span>{escape(label)}</span><b>{escape(amount)}</b></div>'
+            f'<div class="track"><div style="width:{width:.1f}%"></div></div></div>' for label, amount, width in rows)
+            or '<div class="note">None</div>') + "</div>" for colour, title, rows in groups) + "</div>"
+
+
+def orphans(rows):
+    """Budget lines Lock 4 could not place: (row, head, unit, amount, problem)."""
+    body = "".join(f"<tr><td>{row}</td><td>{escape(head)}</td><td>{escape(unit)}</td>"
+                   f'<td class="num">{escape(amount)}</td><td>{escape(problem)}</td></tr>'
+                   for row, head, unit, amount, problem in rows)
+    return ('<div class="scroll"><table><thead><tr><th>Row</th><th>P&amp;L head</th><th>Business unit</th>'
+            f'<th class="num">Budget</th><th>Problem</th></tr></thead><tbody>{body}</tbody></table></div>')
 
 
 def net_line(items):
