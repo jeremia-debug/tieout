@@ -548,8 +548,8 @@ def mapping_editor(data, path):
 
 
 def export(key):
-    st.markdown("The full workbook: **Main P&L**, **Reconciliation**, **Exceptions**, **Trace Detail** and, "
-                "when your GSheet is in the folder, **GSheet Diff**.")
+    st.markdown("The full workbook: **Main P&L**, **Reconciliation**, **Exceptions**, and "
+                "**Trace Detail**.")
     st.download_button("Download TieOut_PnL.xlsx", data=lambda: workbook_bytes(*key),
                        file_name="TieOut_PnL.xlsx", type="primary", icon=":material/download:",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", on_click="ignore")
